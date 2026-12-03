@@ -259,11 +259,11 @@ class ForceViewer:
 
         self.finished = True
         self.status.configure(
-            text=f"Run complete: {len(self.times)} samples collected"
+            text=f"Trial recording complete: {len(self.times)} samples"
         )
-        self.save_button.configure(state=tk.NORMAL)
-        self.discard_button.configure(state=tk.NORMAL)
-        self._redraw()
+
+        # Close this trial's graph automatically; no save prompt.
+        self.root.after(1500, self._discard)
 
     def _save(self):
         if not self.times:

@@ -9,6 +9,8 @@ import json
 import subprocess
 from pathlib import Path
 import queue
+import csv
+from datetime import datetime, timezone
 
 import config
 import arm_control.arm_config as arm_config
@@ -30,12 +32,16 @@ if config.simulation:
     
 else:
     from rtde_receive import RTDEReceiveInterface
-    from rtde_control import RTDEControlInterface
-    from rtde_io import RTDEIOInterface
 
-    rtde_r = RTDEReceiveInterface(config.host_ip, float(config.rtde_freq))
-    rtde_c = RTDEControlInterface(config.host_ip)
-    rtde_io = RTDEIOInterface(config.host_ip)
+    rtde_r = RTDEReceiveInterface(config.host_ip, float(getattr(config, "rtde_freq", 500.0)))
+    if config.simple:
+        rtde_c = None
+        rtde_io = None
+    else: 
+        from rtde_control import RTDEControlInterface
+        from rtde_io import RTDEIOInterface
+        rtde_c = RTDEControlInterface(config.host_ip)
+        rtde_io = RTDEIOInterface(config.host_ip)
     robot = None
     force_offset = np.zeros(6)
 
@@ -52,7 +58,7 @@ def format_pose(values):
     return "p" + format_vector(as_list(values))
 
 class LiveForcePlot:
-    def __init__(self, title="Live End-Effector Force"):
+    def __init__(self):
         viewer_path = (
             Path(__file__).resolve().parent.parent
             / "sensing"
@@ -61,7 +67,7 @@ class LiveForcePlot:
 
         if not viewer_path.exists():
             raise FileNotFoundError(
-                f"Force plot viewer not found: {viewer_path}"
+                f"Force Plot Viewer not found: {viewer_path}"
             )
 
         self.process = subprocess.Popen(
@@ -83,7 +89,7 @@ class LiveForcePlot:
         self.writer_thread.start()
 
         print(
-            f"Force graph viewer launched: {viewer_path}",
+            f"Force Graph Viewer Launched: {viewer_path}",
             flush=True
         )
 
@@ -108,7 +114,7 @@ class LiveForcePlot:
 
         except (BrokenPipeError, OSError, ValueError) as exc:
             print(
-                f"Force viewer stopped receiving samples: {exc}",
+                f"Force Viewer Stopped Receiving Samples: {exc}",
                 flush=True
             )
 
@@ -308,21 +314,27 @@ def wait_pose(
         time.sleep(0.05)
     return False
 
-def start_force_monitor():
+def start_force_monitor(interval=None, show_graph=True):
     if config.simulation:
         print("Force Monitoring Unavailable in Simulation Mode")
         return None
 
-    sample_rate_hz = float(config.rtde_freq)
-
-    if sample_rate_hz <= 0:
-        raise ValueError("config.rtde_freq must be positive")
-
-    sample_period = 1.0 / sample_rate_hz
+    if interval is None:
+        sample_rate_hz = float(
+            getattr(config, "rtde_freq", 500.0)
+        )
+        if sample_rate_hz <= 0:
+            raise ValueError("config.rtde_freq must be positive")
+        sample_period = 1.0 / sample_rate_hz
+    else:
+        sample_period = float(interval)
+        if sample_period <= 0:
+            raise ValueError("interval must be positive")
+        sample_rate_hz = 1.0 / sample_period
 
     stop_event = threading.Event()
     pause_event = threading.Event()
-    live_plot = LiveForcePlot()
+    live_plot = LiveForcePlot() if show_graph else None
 
     monitor_state = {
         "sample_count": 0,
@@ -381,11 +393,13 @@ def start_force_monitor():
 
                 elapsed = time.monotonic() - start_time
 
-                live_plot.sample(
-                    elapsed,
-                    force_tcp,
-                    tcp_speed_m_s
-                )
+                if live_plot is not None:
+                    live_plot.sample(
+                        elapsed,
+                        force_tcp,
+                        tcp_speed_m_s
+                    )
+                    
                 monitor_state["sample_count"] += 1
 
                 next_sample_time += sample_period
@@ -403,7 +417,8 @@ def start_force_monitor():
             )
 
         finally:
-            live_plot.finish()
+            if live_plot is not None:
+                live_plot.finish()
 
     thread = threading.Thread(
         target=monitor,
@@ -499,6 +514,282 @@ def set_force_offset(offset):
 
 def get_force_offset():
     return force_offset.copy()
+
+
+def start_force_csv_recorder(
+    csv_path,
+    metadata,
+    sample_rate_hz=None,
+    show_graph=True
+):
+    """
+    Record force/torque, TCP linear velocity, and TCP pose to a CSV.
+
+    Force, torque, and velocity are expressed in the current TCP frame.
+    TCP pose is expressed in the robot base frame (m and rad).
+    """
+    if config.simulation:
+        raise RuntimeError(
+            "CSV force collection requires the real robot"
+        )
+
+    if sample_rate_hz is None:
+        sample_rate_hz = float(
+            getattr(config, "rtde_freq", 500.0)
+        )
+
+    sample_rate_hz = float(sample_rate_hz)
+
+    if sample_rate_hz <= 0:
+        raise ValueError("sample_rate_hz must be positive")
+
+    sample_period = 1.0 / sample_rate_hz
+    csv_path = Path(csv_path)
+    csv_path.parent.mkdir(parents=True, exist_ok=True)
+    metadata = dict(metadata)
+
+    stop_event = threading.Event()
+    ready_event = threading.Event()
+
+    live_plot = LiveForcePlot() if show_graph else None
+
+    state = {
+        "sample_count": 0,
+        "start_monotonic": None,
+        "error": None,
+    }
+
+    columns = [
+        "sample_index",
+        "elapsed_time_s",
+        "Fx_tcp_N",
+        "Fy_tcp_N",
+        "Fz_tcp_N",
+        "Mx_tcp_Nm",
+        "My_tcp_Nm",
+        "Mz_tcp_Nm",
+        "Vx_tcp_m_s",
+        "Vy_tcp_m_s",
+        "Vz_tcp_m_s",
+        "tcp_speed_magnitude_m_s",
+        "tcp_x_base_m",
+        "tcp_y_base_m",
+        "tcp_z_base_m",
+        "tcp_rx_base_rad",
+        "tcp_ry_base_rad",
+        "tcp_rz_base_rad"
+    ]
+
+    def record():
+        try:
+            with csv_path.open(
+                "w",
+                newline="",
+                encoding="utf-8"
+            ) as csv_file:
+                metadata_writer = csv.writer(csv_file)
+                metadata_writer.writerow(["# Trial metadata"])
+
+                for key, value in metadata.items():
+                    metadata_writer.writerow([f"# {key}", value])
+
+                # Separate metadata from the per-sample table.
+                metadata_writer.writerow([])
+                metadata_writer.writerow(["# Per-sample measurements"])
+                
+                writer = csv.DictWriter(
+                    csv_file,
+                    fieldnames=columns
+                )
+                writer.writeheader()
+                csv_file.flush()
+
+                start_time = time.monotonic()
+                state["start_monotonic"] = start_time
+                ready_event.set()
+
+                next_sample_time = start_time
+                sample_index = 0
+
+                while not stop_event.is_set():
+                    # Read TCP pose, wrench, and linear/angular TCP speed.
+                    tcp_pose = np.asarray(
+                        rtde_r.getActualTCPPose(),
+                        dtype=float
+                    ).flatten()
+
+                    raw_wrench = np.asarray(
+                        rtde_r.getActualTCPForce(),
+                        dtype=float
+                    ).flatten()
+
+                    tcp_speed = np.asarray(
+                        rtde_r.getActualTCPSpeed(),
+                        dtype=float
+                    ).flatten()
+
+                    if (
+                        tcp_pose.size < 6
+                        or raw_wrench.size < 6
+                        or tcp_speed.size < 6
+                    ):
+                        raise RuntimeError(
+                            "RTDE returned an incomplete TCP pose, "
+                            "force, or speed sample"
+                        )
+
+                    # Subtract the sensor zero captured before the trial.
+                    force_offset = np.asarray(
+                        get_force_offset(),
+                        dtype=float
+                    ).flatten()
+
+                    corrected_wrench_base = (
+                        raw_wrench[:6] - force_offset[:6]
+                    )
+
+                    # Convert force, torque, and linear velocity to the
+                    # current TCP coordinate frame.
+                    tcp_rotation = Rotation.from_rotvec(
+                        tcp_pose[3:6]
+                    ).as_matrix()
+
+                    force_tcp = (
+                        tcp_rotation.T @ corrected_wrench_base[:3]
+                    )
+
+                    torque_tcp = (
+                        tcp_rotation.T @ corrected_wrench_base[3:6]
+                    )
+
+                    velocity_tcp = (
+                        tcp_rotation.T @ tcp_speed[:3]
+                    )
+
+                    elapsed_time = time.monotonic() - start_time
+
+                    if live_plot is not None:
+                        live_plot.sample(
+                            elapsed_time,
+                            force_tcp,
+                            float(np.linalg.norm(velocity_tcp))
+                        )
+
+                    row = {
+                        "sample_index": sample_index,
+                        "elapsed_time_s": time.monotonic(),
+                        "Fx_tcp_N": force_tcp[0],
+                        "Fy_tcp_N": force_tcp[1],
+                        "Fz_tcp_N": force_tcp[2],
+                        "Mx_tcp_Nm": torque_tcp[0],
+                        "My_tcp_Nm": torque_tcp[1],
+                        "Mz_tcp_Nm": torque_tcp[2],
+                        "Vx_tcp_m_s": velocity_tcp[0],
+                        "Vy_tcp_m_s": velocity_tcp[1],
+                        "Vz_tcp_m_s": velocity_tcp[2],
+                        "tcp_speed_magnitude_m_s":
+                            np.linalg.norm(velocity_tcp),
+                        "tcp_x_base_m": tcp_pose[0],
+                        "tcp_y_base_m": tcp_pose[1],
+                        "tcp_z_base_m": tcp_pose[2],
+                        "tcp_rx_base_rad": tcp_pose[3],
+                        "tcp_ry_base_rad": tcp_pose[4],
+                        "tcp_rz_base_rad": tcp_pose[5]
+                    }
+
+                    writer.writerow(row)
+                    sample_index += 1
+                    state["sample_count"] = sample_index
+
+                    # Periodically flush data to disk.
+                    if sample_index % 100 == 0:
+                        csv_file.flush()
+
+                    # Pace the polling loop at the requested sample rate.
+                    next_sample_time += sample_period
+                    remaining = next_sample_time - time.monotonic()
+
+                    if remaining > 0:
+                        stop_event.wait(remaining)
+                    else:
+                        # Don't busy-loop if the computer falls behind.
+                        next_sample_time = time.monotonic()
+
+                csv_file.flush()
+
+        except Exception as exc:
+            state["error"] = exc
+            ready_event.set()
+        finally:
+            if live_plot is not None:
+                live_plot.finish()
+
+    thread = threading.Thread(
+        target=record,
+        name="force-csv-recorder",
+        daemon=True
+    )
+    thread.start()
+
+    if not ready_event.wait(timeout=5.0):
+        stop_event.set()
+        raise TimeoutError("Force CSV recorder did not start")
+
+    if state["error"] is not None:
+        stop_event.set()
+        raise RuntimeError(
+            f"Could not start CSV recording: {state['error']}"
+        ) from state["error"]
+
+    print(f"Recording this trial to: {csv_path}", flush=True)
+
+    return {
+        "path": csv_path,
+        "thread": thread,
+        "stop_event": stop_event,
+        "state": state,
+        "sample_rate_hz": sample_rate_hz,
+    }
+
+
+def stop_force_csv_recorder(recorder):
+    """Stop a trial's CSV recording and report its achieved sample rate."""
+    if recorder is None:
+        return
+
+    recorder["stop_event"].set()
+    recorder["thread"].join(timeout=5.0)
+
+    if recorder["thread"].is_alive():
+        raise RuntimeError(
+            "Force CSV recorder did not stop within 5 seconds"
+        )
+
+    state = recorder["state"]
+
+    if state["error"] is not None:
+        raise RuntimeError(
+            f"Force CSV recording failed: {state['error']}"
+        ) from state["error"]
+
+    sample_count = state["sample_count"]
+    start_time = state["start_monotonic"]
+
+    if start_time is None:
+        duration = 0.0
+        average_rate = 0.0
+    else:
+        duration = max(time.monotonic() - start_time, 1e-9)
+        average_rate = sample_count / duration
+
+    print(
+        f"Saved {sample_count} samples to {recorder['path']} "
+        f"({average_rate:.1f} samples/s; "
+        f"requested {recorder['sample_rate_hz']:.1f} Hz)",
+        flush=True
+    )
+
+    return recorder["path"]
 
 # Motion control
 def moveJ(joints, speed, acceleration):    
@@ -1997,252 +2288,6 @@ def force_preparation_menu():
         print("Invalid input, try again")
 
 
-# def prepare_force(
-#         halt=False,
-#         rosin = False,
-#         task_frame = None
-#     ):
-
-#     if halt:
-#         stop()
-#         sys.exit()
-
-#     if config.simulation:
-#         return
-
-#     if task_frame is None:
-#         raise ValueError(
-#             "Task Frame Must Be Generated Before Bowing"
-#         )
-
-#     if rosin:
-#         selection_vector = arm_config.rosin_selection_vector
-#         wrench = arm_config.rosin_wrench
-#         limits = arm_config.rosin_limits
-#         frog_pose = np.asarray(
-#             arm_config.rosin_position["frog"],
-#             dtype = float
-#         )
-#         tip_pose = np.asarray(
-#             arm_config.rosin_position["tip"],
-#             dtype = float
-#         )
-
-#     else:
-#         selection_vector = arm_config.selection_vector
-#         wrench = arm_config.wrench
-#         limits = arm_config.limits
-#         frog_pose = np.asarray(
-#             arm_config.data["string_paths"]
-#             [arm_config.current_string]["frog"],
-#             dtype=float
-#         )
-
-#         tip_pose = np.asarray(
-#             arm_config.data["string_paths"]
-#             [arm_config.current_string]["tip"],
-#             dtype=float
-#         )
-
-#     distance = distance_from_frog(frog_pose, tip_pose)
-
-#     force_magnitude = arm_config.bow_force + arm_config.force_constant * distance
-
-#     force_magnitude = np.clip(
-#         force_magnitude,
-#         -arm_config.max_force,
-#         arm_config.max_force
-#     )
-
-#     force_z = -force_magnitude
-
-#     force_wrench = list(as_list(wrench))
-#     force_wrench[0] = 0.0
-#     force_wrench[1] = 0.0
-#     force_wrench[2] = force_z
-#     force_wrench[3] = 0.0
-#     force_wrench[4] = 0.0
-#     force_wrench[5] = 0.0
-
-#     ur_task_frame = np.asarray(task_frame, dtype = float).copy()
-#     ur_task_frame[:3] /= 1000.0
-#     ur_task_frame[3:6] = np.deg2rad(ur_task_frame[3:6])
-
-#     prepare_selection = [0, 0, 1, 0, 0, 0]
-#     prepare_wrench = [0, 0, force_z, 0, 0, 0]
-#     prepare_limits = list(as_list(limits))
-#     prepare_limits[2] = arm_config.force_z_speed_limit
-
-#     R_task = Rotation.from_rotvec(np.deg2rad(task_frame[3:6])).as_matrix()
-#     task_z = R_task[:, 2]
-
-#     tolerance = arm_config.force_tolerance
-#     timeout = arm_config.force_prepare_timeout
-
-#     bow_vector = tip_pose[:3] - frog_pose[:3]
-#     bow_length = np.linalg.norm(bow_vector)
-
-#     if bow_length < 1e-9:
-#         raise ValueError(
-#             "Frog and Tip Positions are Identical"
-#         )
-
-#     bow_direction = bow_vector / bow_length
-
-#     frog_x = frog_pose[0] / 1000.0
-#     frog_y = frog_pose[1] / 1000.0
-#     frog_z = frog_pose[2] / 1000.0
-
-#     bow_dir_x = bow_direction[0]
-#     bow_dir_y = bow_direction[1]
-#     bow_dir_z = bow_direction[2]
-
-#     bow_length_m = bow_length / 1000.0
-
-#     limits = list(as_list(limits))
-#     limits[2] = arm_config.force_z_speed_limit
-  
-#     print("\nPreparing Force Mode")
-
-#     send_urscript("write_output_integer_register(12, 0)", wait = 0.0)
-
-#     script = f"""
-# def prepare_force():
-#     thread force_controller():
-
-#         while True:
-#             actual = get_actual_tcp_pose()
-
-#             frog_dx = actual[0] - {frog_x:.10f}
-#             frog_dy = actual[1] - {frog_y:.10f}
-#             frog_dz = actual[2] - {frog_z:.10f}
-
-#             distance = (
-#                 frog_dx * {bow_dir_x:.10f}
-#                 + frog_dy * {bow_dir_y:.10f}
-#                 + frog_dz * {bow_dir_z:.10f}
-#             )
-
-#             if distance < 0.0:
-#                 distance = 0.0
-#             end
-
-#             if distance > {bow_length_m:.10f}:
-#                 distance = {bow_length_m:.10f}
-#             end
-
-#             force_magnitude = (
-#                 {arm_config.bow_force:.10f}
-#                 + {arm_config.force_constant:.10f} * distance
-#             )
-
-#             if force_magnitude < 0.0:
-#                 force_magnitude = 0.0
-#             end
-
-
-#             if force_magnitude > {arm_config.max_force:.10f}:
-#                 force_magnitude = {arm_config.max_force:.10f}
-#             end
-
-#             commanded_force = -force_magnitude
-
-#             force_mode(
-#                 {format_pose(ur_task_frame)},
-#                 {format_vector(selection_vector)},
-#                 [0, 0, commanded_force, 0, 0, 0],
-#                 {arm_config.force_type},
-#                 {format_vector(limits)}
-#             )
-
-#             sync()
-
-#         end
-#     end
-
-#     global force_handler = run force_controller()
-#     sleep(0.1)
-
-#     start_time = get_steptime()
-#     force_ready = False
-
-#     while True:
-#         tcp_force = get_tcp_force()
-
-#         task_force = (
-#             tcp_force[0] * {task_z[0]:.10f} +
-#             tcp_force[1] * {task_z[1]:.10f} +
-#             tcp_force[2] * {task_z[2]:.10f}
-#         )
-
-#         if abs (task_force - ({force_z:.10f})) <= {tolerance:.10f}:
-#             force_ready = True
-#             break
-#         end
-
-#         if get_steptime() - start_time > {timeout:.3f}:
-#             break
-#         end
-
-#         sync()
-#     end
-
-#     kill force_handler
-#     end_force_mode()
-
-#     if force_ready:
-#         write_output_integer_register(12, 1)
-#     else:
-#         write_output_integer_register(12, 2)
-#     end
-
-# end
-
-# prepare_force()
-# """
-
-
-#     # script = f"""
-#     # force_mode(
-#     #     {format_pose(ur_task_frame)},
-#     #     {format_vector(selection_vector)},
-#     #     {format_vector(force_wrench)},
-#     #     {arm_config.force_type},
-#     #     {format_vector(limits)}
-#     # )
-
-#     # movel(
-#     #     {format_pose(ur_target_pose)},
-#     #     a = {arm_config.bow_acceleration},
-#     #     v = {arm_config.bow_speed}
-#     # )
-
-#     # end_force_mode()
-#     # """
-
-#     send_urscript(
-#         script,
-#         wait = 0.0
-#     )
-
-#     start_time = time.time()
-
-#     while time.time() - start_time < timeout + 2.0:
-#         value = rtde_r.getOutputIntRegister(12)
-
-#         if value == 1:
-#             print(f"Force Prepared: (force_z:.3f) N")
-#             return True
-#         if value == 2:
-#             print("Force Preparation Failed")
-#             return False
-#         time.sleep(0.01)
-
-#     print("Force Preparation Timed Out")
-
-#     return False
-
-
 def prepare_force(
     task_frame,
     selection_vector,
@@ -2517,11 +2562,12 @@ def stop():
 def make_simple_bow_poses(
     frog_pose,
     stroke_length_mm,
-    stroke_axis = "x",
-    stroke_direction = -1.0,
+    stroke_axis="x",
+    stroke_direction=-1.0,
     tcp_y_offset_mm=0.0,
     z_offset_mm=0.0,
-    pitch_deg=0.0
+    pitch_deg=0.0,
+    bow_roll_deg=0.0
 ):
     frog_pose = np.asarray(
         as_list(frog_pose),
@@ -2539,89 +2585,95 @@ def make_simple_bow_poses(
     tcp_y_offset_mm = float(tcp_y_offset_mm)
     z_offset_mm = float(z_offset_mm)
     pitch_deg = float(pitch_deg)
+    bow_roll_deg = float(bow_roll_deg)
     stroke_axis = str(stroke_axis).lower()
 
     if stroke_axis not in ("x", "y"):
         raise ValueError("stroke_axis must be 'x' or 'y'")
 
     if not np.isfinite(stroke_length_mm) or stroke_length_mm <= 0:
-        raise ValueError("stroke_length_mm must be positive and finite")
+        raise ValueError(
+            "stroke_length_mm must be positive and finite"
+        )
 
     if stroke_direction not in (-1.0, 1.0):
-        raise ValueError("stroke_direction must be either -1.0 or 1.0")
+        raise ValueError(
+            "stroke_direction must be +1.0 or -1.0"
+        )
 
     if not np.all(np.isfinite([
         tcp_y_offset_mm,
         z_offset_mm,
-        pitch_deg
+        pitch_deg,
+        bow_roll_deg
     ])):
-        raise ValueError("Simple bow offsets and pitch must be finite")
-
-    rotation = Rotation.from_rotvec(
-        np.deg2rad(frog_pose[3:6])
-    ).as_matrix()
-
-    local_stroke = np.zeros(3, dtype=float)
-
-    if stroke_axis == "x":
-        local_stroke[0] = stroke_direction * stroke_length_mm
-        local_stroke[1] = tcp_y_offset_mm
-    else:
-        local_stroke[0] = tcp_y_offset_mm
-        local_stroke[1] = stroke_direction * stroke_length_mm
-
-    local_stroke[2] = (
-        z_offset_mm
-        + stroke_direction
-        * stroke_length_mm
-        * np.tan(np.deg2rad(pitch_deg))
-    )
-
-    local_start_offset = np.array(
-        [0.0, tcp_y_offset_mm, 0.0],
-        dtype=float
-    )
-
-    if stroke_axis == "y":
-        local_start_offset[1] = 0.0
-
-    frog_position = (
-        frog_pose[:3]
-        + rotation @ local_start_offset
-    )
-
-    middle_position = (
-        frog_position
-        + rotation @ (0.5 * local_stroke)
-    )
-
-    tip_position = (
-        frog_position
-        + rotation @ local_stroke
-    )
-
-    frog_target = frog_pose.copy()
-    middle_target = frog_pose.copy()
-    tip_target = frog_pose.copy()
-
-    frog_target[:3] = frog_position
-    middle_target[:3] = middle_position
-    tip_target[:3] = tip_position
-
-    actual_stroke_mm = float(
-        np.linalg.norm(tip_target[:3] - frog_target[:3])
-    )
-
-    if actual_stroke_mm < 1.0:
         raise ValueError(
-            f"Derived stroke is only {actual_stroke_mm:.3f} mm. "
-            "Check stroke_length_mm and stroke_axis."
+            "Stroke offsets, pitch, and roll must be finite"
         )
 
+    # Convert the calibrated frog rotation vector from degrees to radians.
+    frog_rotation = Rotation.from_rotvec(
+        np.deg2rad(frog_pose[3:6])
+    )
+
+    # Position offsets are calculated in the calibrated frog TCP frame.
+    frog_rotation_matrix = frog_rotation.as_matrix()
+
+    # Compose roll as a rotation about the frog TCP's local X axis.
+    local_roll = Rotation.from_rotvec(
+        np.deg2rad([bow_roll_deg, 0.0, 0.0])
+    )
+    bow_rotation = frog_rotation * local_roll
+
+    # Store the resulting orientation in the project's degree convention.
+    bow_orientation_deg = np.rad2deg(
+        bow_rotation.as_rotvec()
+    )
+
+    # Select the TCP-local stroke axis. For the usual X stroke, local Y is
+    # the adjustable position offset, e.g. relative to the bridge.
+    stroke_index = 0 if stroke_axis == "x" else 1
+    offset_index = 1 if stroke_axis == "x" else 0
+
+    def pose_at_fraction(fraction):
+        # Begin with zero displacement in the frog TCP frame.
+        local_position = np.zeros(3, dtype=float)
+
+        # Apply the lateral offset consistently across the entire stroke.
+        local_position[offset_index] = tcp_y_offset_mm
+
+        # Move from the frog toward the derived tip.
+        local_position[stroke_index] = (
+            stroke_direction * stroke_length_mm * fraction
+        )
+
+        # Interpolate the configured Z correction along the stroke.
+        local_position[2] += z_offset_mm * fraction
+
+        # Add any extra vertical slope specified by pitch.
+        local_position[2] += (
+            stroke_direction
+            * stroke_length_mm
+            * fraction
+            * np.tan(np.deg2rad(pitch_deg))
+        )
+
+        # Rotate the position displacement into robot-base coordinates.
+        position_base = (
+            frog_pose[:3]
+            + frog_rotation_matrix @ local_position
+        )
+
+        pose = frog_pose.copy()
+        pose[:3] = position_base
+        pose[3:6] = bow_orientation_deg
+
+        return pose.tolist()
+
     return {
-        "frog": frog_target.tolist(),
-        "middle": middle_target.tolist(),
-        "tip": tip_target.tolist(),
+        "frog": pose_at_fraction(0.0),
+        "middle": pose_at_fraction(0.5),
+        "tip": pose_at_fraction(1.0),
     }
 
 def make_simple_bow_path(
@@ -2730,6 +2782,203 @@ def move_to_bow_start(
         speed,
         acceleration
     )
+
+    return approach_pose.tolist()
+
+def run_simple_bow_trial(
+    bow_path,
+    hover_pose,
+    approach_height_mm,
+    approach_speed,
+    approach_acceleration,
+    bow_speed,
+    bow_acceleration,
+    cycles,
+    csv_path=None,
+    csv_metadata=None,
+    autonomous = False,
+    start_from_approach=False,
+    return_to_hover=True
+):
+    if config.simulation and csv_path is not None:
+        raise RuntimeError(
+            "CSV force collection requires the real robot"
+        )
+
+    if len(bow_path) < 2:
+        raise ValueError("bow_path must contain at least two poses")
+
+    if cycles <= 0:
+        raise ValueError("cycles must be positive")
+
+    bow_path = [
+        np.asarray(as_list(pose), dtype=float).flatten()
+        for pose in bow_path
+    ]
+
+    for index, pose in enumerate(bow_path):
+        if pose.shape != (6,) or not np.all(np.isfinite(pose)):
+            raise ValueError(
+                f"bow_path pose {index} must be a finite 6-value pose"
+            )
+
+    hover_pose = np.asarray(
+        as_list(hover_pose),
+        dtype = float
+    ).flatten()
+
+    if hover_pose.shape != (6,):
+        raise ValueError("hover_pose must contain 6 values")
+
+    approach_pose = bow_path[0].copy()
+    approach_pose[2] += float(approach_height_mm)
+
+    if not autonomous:
+        user.beep()
+        user.wait_for_enter("Move to Selected Bow Start Position")
+
+    if start_from_approach:
+        travel_pose = approach_pose.copy()
+
+        current_pose = current_pose_mm()
+        travel_pose[2] = max(
+            float(current_pose[2]),
+            float(approach_pose[2])
+        )
+
+
+        moveL(
+            travel_pose.tolist(),
+            approach_speed,
+            approach_acceleration
+        )
+
+        # Lower vertically to this trial's approach point if needed.
+        if abs(travel_pose[2] - approach_pose[2]) > 0.5:
+            moveL(
+                approach_pose.tolist(),
+                approach_speed,
+                approach_acceleration
+            )
+
+    else:
+
+        approach_pose = np.asarray(move_to_bow_start(
+            hover_pose=hover_pose,
+            start_pose=bow_path[0],
+            approach_height_mm=approach_height_mm,
+            speed=approach_speed,
+            acceleration=approach_acceleration
+        ), dtype=float)
+
+    if not autonomous:
+        user.beep()
+        user.wait_for_enter(
+            "Keep the bow clear of the violin, then zero the force sensor"
+        )
+
+    force_offset = zero_force_sensor()
+    set_force_offset(force_offset)
+
+    force_monitor = None
+    recorder = None
+
+    if csv_path is not None:
+        recorder = start_force_csv_recorder(
+            csv_path=csv_path,
+            metadata=csv_metadata or {},
+            sample_rate_hz=float(
+                getattr(config, "rtde_freq", 500.0)
+            ),
+            show_graph=True
+        )
+    elif not config.simulation:
+        force_monitor = start_force_monitor(
+            interval=1.0 / float(
+                getattr(config, "rtde_freq", 500.0)
+            ),
+            show_graph=True
+        )
+
+    try:
+        if not autonomous:
+            user.beep()
+            user.wait_for_enter("Move Onto String")
+    
+        moveL(
+            bow_path[0].tolist(),
+            approach_speed,
+            approach_acceleration
+        )
+
+        if not autonomous:
+            user.beep()
+            user.wait_for_enter("Start Bowing")
+
+        for cycle in range(cycles):
+            user.check_halt()
+
+            print(
+                f"\n=== BOWING CYCLE "
+                f"{cycle + 1}/{cycles} ===",
+                flush=True
+            )
+
+            for segment_index in range(1, len(bow_path)):
+                user.check_halt()
+
+                moveL(
+                    bow_path[segment_index].tolist(),
+                    bow_speed,
+                    bow_acceleration
+                )
+
+                print(
+                    f"Segment {segment_index} complete",
+                    flush=True
+                )
+        
+
+    except Exception:
+        # Abort safely on motion or connection errors; don't continue the sweep.
+        try:
+            stop()
+        except Exception:
+            pass
+        raise
+
+    finally:
+        if recorder is not None:
+            stop_force_csv_recorder(recorder)
+
+        if force_monitor is not None:
+            stop_force_monitor(force_monitor)
+
+    if not autonomous:
+        user.beep()
+        user.wait_for_enter("Lift Bow")
+
+    # Lift back to the raised approach pose.
+    moveL(
+        approach_pose.tolist(),
+        approach_speed,
+        approach_acceleration
+    )
+
+    # Normal runs return to hover. Sweep trials remain at approach height
+    # for the next condition.
+    if return_to_hover:
+        moved_to_hover = moveJ_safe(
+            arm_config.data["violin_hover_joints"],
+            arm_config.joint_speed,
+            arm_config.joint_acceleration,
+            hover_pose.tolist()
+        )
+
+        if moved_to_hover is False:
+            raise RuntimeError(
+                "Could not safely return to violin hover position"
+            )
 
     return approach_pose.tolist()
 

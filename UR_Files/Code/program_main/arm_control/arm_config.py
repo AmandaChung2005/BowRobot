@@ -70,11 +70,15 @@ rosin_limits = [
 tcp_x_offset_mm = 0.0
 tcp_z_offset_mm = 0.0
 stroke_pitch_deg = 0.0
-stroke_length_mm = None
+stroke_length_mm = 500.0
 stroke_y_direction = 0.0
-approach_height_mm = 0.0
+approach_height_mm = 50.0
 simple_approach_speed = 0.0
 simple_approach_acceleration = 0.0
+
+data_collection_y_offsets_mm = []
+data_collection_velocities_m_s = []
+data_collection_cycles = 0
 
 # Spiccato Parameters
 spiccato_offset = 100    # mm from frog
