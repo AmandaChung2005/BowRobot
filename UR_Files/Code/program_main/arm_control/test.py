@@ -1,295 +1,319 @@
-import socket
-import time
-import numpy as np
-from scipy.spatial.transform import Rotation
-from pathlib import Path
-import sys
+"""
+Stationary end-effector force test.
 
-project_path = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(project_path))
+Run from the program_main directory:
+    python sensing/test_stationary_force.py
 
-import config
-
-from rtde_receive import RTDEReceiveInterface
-
-COMMAND_FORCE = 1.0       # N
-TEST_TIME = 5.0            # seconds
-
-FORCE_GAIN_SCALING = 1.6
-FORCE_DAMPING = 0.7
-
-FORCE_LIMITS = [
-    0.05,
-    0.05,
-    0.002,      # 2 mm/s
-    1.0,
-    1.0,
-    1.0
-]
-
-FORCE_TYPE = 2
-SELECTION_VECTOR = [0, 0, 1, 0, 0, 0]
-
-script_counter = 0
-
-def send_urscript(script, wait=0.05):
-
-    global script_counter
-
-    script = script.strip()
-
-    if not script:
-        return
-
-    lines = [
-        line.strip()
-        for line in script.splitlines()
-        if line.strip()
-    ]
-
-    starts_top_level = lines[0].startswith(("def ", "thread "))
-
-    if len(lines) > 1 and not starts_top_level:
-
-        script_counter += 1
-
-        function_name = f"stationary_test_{script_counter}"
-
-        body = "\n".join(
-            " " + line
-            for line in lines
-        )
-
-        script = (
-            f"def {function_name}():\n"
-            f"{body}\n"
-            f"end\n"
-            f"{function_name}()\n"
-        )
-
-    if not script.endswith("\n"):
-        script += "\n"
-
-    with socket.create_connection(
-        (config.host_ip, config.script_port),
-        timeout=5.0
-    ) as sock:
-
-        sock.sendall(
-            script.encode("utf-8")
-        )
-
-    time.sleep(wait)
-
-rtde_r = RTDEReceiveInterface(
-    config.host_ip
-)
-
-def main():
-
-    if not rtde_r.isConnected():
-        raise RuntimeError(
-            f"Could not connect to robot at {config.host_ip}"
-        )
-
-    print()
-    print("UR7e STATIONARY FORCE TEST")
-    print()
-    print(f"Robot IP:           {config.host_ip}")
-    print(f"Commanded Task Fz:  {COMMAND_FORCE:+.3f} N")
-    print(
-        f"Z Speed Limit:      "
-        f"{FORCE_LIMITS[2]:.4f} m/s"
-    )
-    print(
-        f"Gain Scaling:       "
-        f"{FORCE_GAIN_SCALING:.3f}"
-    )
-    print(
-        f"Damping:            "
-        f"{FORCE_DAMPING:.3f}"
-    )
-    print()
-
-    input(
-        "Move robot to the desired stationary position, "
-        "then press ENTER..."
-    )
-
-    tcp_pose = np.asarray(
-        rtde_r.getActualTCPPose(),
-        dtype=float
-    ).flatten()
-
-    R_task = Rotation.from_rotvec(
-        tcp_pose[3:6]
-    ).as_matrix()
-
-    task_z = R_task[:, 2]
-
-    print()
-    print("TASK FRAME")
-    
-    print(
-        f"Task Z base = "
-        f"[{task_z[0]:+.6f}, "
-        f"{task_z[1]:+.6f}, "
-        f"{task_z[2]:+.6f}]"
-    )
-
-    print()
-
-
-    task_frame = (
-        "p["
-        f"{tcp_pose[0]}, "
-        f"{tcp_pose[1]}, "
-        f"{tcp_pose[2]}, "
-        f"{tcp_pose[3]}, "
-        f"{tcp_pose[4]}, "
-        f"{tcp_pose[5]}"
-        "]"
-    )
-
-
-    print("Entering force mode...")
-
-    script = f"""
-def stationary_force_test():
-
-    force_mode_set_gain_scaling(
-        {FORCE_GAIN_SCALING}
-    )
-
-    force_mode_set_damping(
-        {FORCE_DAMPING}
-    )
-
-    force_mode(
-        {task_frame},
-        {SELECTION_VECTOR},
-        [0, 0, {COMMAND_FORCE}, 0, 0, 0],
-        {FORCE_TYPE},
-        {FORCE_LIMITS}
-    )
-
-end
-
-stationary_force_test()
+This script reads RTDE force and TCP pose only. It does not command motion,
+start force mode, or call an RTDE control interface.
 """
 
-    send_urscript(
-        script,
-        wait=0.05
-    )
+import json
+import queue
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
 
-    print("Force mode active.")
-    print()
+import numpy as np
+from scipy.spatial.transform import Rotation
 
-    print("LIVE DATA")
 
-    start_time = time.time()
+# ---------------------------------------------------------------------------
+# Project paths and settings
+# ---------------------------------------------------------------------------
 
-    final_raw_task_fz = 0.0
-    final_vz_task = 0.0
+# This file is in program_main/sensing; its parent is program_main.
+PROGRAM_MAIN_PATH = Path(__file__).resolve().parent.parent
 
-    try:
+# The live viewer is in the same folder as this test script.
+FORCE_VIEWER_PATH = Path(__file__).resolve().parent.parent /"sensing"/ "force_viewer.py"
 
-        while time.time() - start_time < TEST_TIME:
-            wrench = np.asarray(
-                rtde_r.getActualTCPForce(),
-                dtype=float
-            ).flatten()
+# Request the e-Series RTDE maximum rate. Actual throughput may be lower.
+SAMPLE_RATE_HZ = 500.0
 
-            force_base = wrench[:3]
+# Leave False to show the measured force as reported after TCP-frame
+# conversion. Enable only if the robot starts unloaded and you want to
+# subtract the average initial reading from subsequent samples.
+TARE_AT_START = False
 
-            force_task = (
-                R_task.T @ force_base
+# If taring is enabled, collect this many seconds of baseline samples.
+TARE_DURATION_SECONDS = 1.0
+
+
+# ---------------------------------------------------------------------------
+# Add project folder and read robot IP configuration
+# ---------------------------------------------------------------------------
+
+sys.path.insert(0, str(PROGRAM_MAIN_PATH))
+
+import config  # noqa: E402
+
+
+# Force this test to use the real robot's RTDE receive connection.
+config.simulation = False
+
+
+class ForceViewerStream:
+    """Queue samples to a separate force_viewer.py process."""
+
+    def __init__(self, viewer_path):
+        if not viewer_path.exists():
+            raise FileNotFoundError(
+                f"Force viewer not found: {viewer_path}"
             )
 
-            task_fz = float(
-                force_task[2]
-            )
+        # Start a new viewer process with an empty plot for this test run.
+        self.process = subprocess.Popen(
+            [sys.executable, "-u", str(viewer_path)],
+            stdin=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            bufsize=1
+        )
 
-            speed = np.asarray(
-                rtde_r.getActualTCPSpeed(),
-                dtype=float
-            ).flatten()
+        # The queue keeps graph communication separate from RTDE sampling.
+        self.samples = queue.Queue()
+        self.closed = False
 
-            velocity_base = speed[:3]
+        # This worker forwards queued samples to the viewer.
+        self.writer_thread = threading.Thread(
+            target=self._write_samples,
+            name="stationary-force-viewer-writer",
+            daemon=True
+        )
+        self.writer_thread.start()
 
-            velocity_task = (
-                R_task.T @ velocity_base
-            )
+    def _write_samples(self):
+        """Send queued JSON records to the viewer."""
+        try:
+            while True:
+                message = self.samples.get()
 
-            vz_task = float(
-                velocity_task[2]
-            )
+                # None marks the end of this test recording.
+                if message is None:
+                    if self.process.poll() is None:
+                        self.process.stdin.write(
+                            json.dumps({"type": "finish"}) + "\n"
+                        )
+                        self.process.stdin.flush()
+                        self.process.stdin.close()
+                    return
 
-            error = (
-                task_fz - COMMAND_FORCE
-            )
+                # Stop writing if the user closed the viewer window.
+                if self.process.poll() is not None:
+                    return
 
-            current_pose = np.asarray(
-                rtde_r.getActualTCPPose(),
-                dtype=float
-            ).flatten()
+                self.process.stdin.write(
+                    json.dumps(message) + "\n"
+                )
+                self.process.stdin.flush()
 
-            z = float(
-                current_pose[2]
-            )
-
-            final_raw_task_fz = task_fz
-            final_vz_task = vz_task
-
+        except (BrokenPipeError, OSError, ValueError) as exc:
             print(
-                f"Cmd Fz: {COMMAND_FORCE:+7.3f} N | "
-                f"Measured Fz: {task_fz:+7.3f} N | "
-                f"Error: {error:+7.3f} N | "
-                f"Z: {z:+.5f} m | "
-                f"Vz_task: {vz_task:+.5f} m/s",
+                f"Force viewer stopped receiving data: {exc}",
                 flush=True
             )
 
-            time.sleep(0.05)
+    def add_sample(self, elapsed_s, force_tcp, tcp_speed_m_s):
+        """Queue a force and speed reading for plotting."""
+        if self.closed or self.process.poll() is not None:
+            return
+
+        force_tcp = np.asarray(force_tcp, dtype=float).flatten()
+        tcp_speed_m_s = float(tcp_speed_m_s)
+
+        if force_tcp.size < 3:
+            return
+
+        values = [
+            float(elapsed_s),
+            float(force_tcp[0]),
+            float(force_tcp[1]),
+            float(force_tcp[2]),
+            tcp_speed_m_s
+        ]
+
+        if not np.all(np.isfinite(values)):
+            return
+
+        self.samples.put({
+            "type": "sample",
+            "time": values[0],
+            "fx": values[1],
+            "fy": values[2],
+            "fz": values[3],
+            "tcp_speed_m_s": values[4],
+        })
+
+    def finish(self):
+        """Finish recording and leave the viewer open for save/discard."""
+        if self.closed:
+            return
+
+        self.closed = True
+        self.samples.put(None)
+        self.writer_thread.join(timeout=3.0)
+
+
+def read_tcp_sample(rtde_receive):
+    """Read RTDE data and express force/linear velocity in the TCP frame."""
+    tcp_pose = np.asarray(
+        rtde_receive.getActualTCPPose(),
+        dtype=float
+    ).flatten()
+
+    tcp_force = np.asarray(
+        rtde_receive.getActualTCPForce(),
+        dtype=float
+    ).flatten()
+
+    tcp_speed = np.asarray(
+        rtde_receive.getActualTCPSpeed(),
+        dtype=float
+    ).flatten()
+
+    if tcp_pose.size < 6 or tcp_force.size < 3 or tcp_speed.size < 3:
+        raise RuntimeError(
+            "RTDE returned an incomplete TCP pose, force, or speed sample"
+        )
+
+    # Convert the TCP orientation rotation vector into a rotation matrix.
+    tcp_rotation = Rotation.from_rotvec(
+        tcp_pose[3:6]
+    ).as_matrix()
+
+    # Transform the measured linear force and velocity to current TCP axes.
+    force_in_tcp_frame = tcp_rotation.T @ tcp_force[:3]
+    speed_in_tcp_frame = tcp_rotation.T @ tcp_speed[:3]
+
+    # Plot the magnitude of linear TCP velocity as the viewer's fourth line.
+    tcp_speed_magnitude = float(
+        np.linalg.norm(speed_in_tcp_frame)
+    )
+
+    return force_in_tcp_frame, tcp_speed_magnitude
+
+
+def collect_tare_offset(rtde_receive):
+    """Optionally estimate force baseline while the TCP is unloaded."""
+    sample_count = max(
+        1,
+        int(SAMPLE_RATE_HZ * TARE_DURATION_SECONDS)
+    )
+
+    samples = []
+
+    print(
+        f"Collecting unloaded force baseline for "
+        f"{TARE_DURATION_SECONDS:.1f} seconds..."
+    )
+
+    for _ in range(sample_count):
+        force_tcp, _ = read_tcp_sample(rtde_receive)
+        samples.append(force_tcp)
+        time.sleep(1.0 / SAMPLE_RATE_HZ)
+
+    return np.mean(np.asarray(samples), axis=0)
+
+
+def main():
+    """Connect, display live stationary force data, and clean up on stop."""
+    if not FORCE_VIEWER_PATH.exists():
+        raise FileNotFoundError(
+            f"Force viewer not found: {FORCE_VIEWER_PATH}"
+        )
+
+    from rtde_receive import RTDEReceiveInterface
+
+    # Prompt before connecting/recording; do not move the robot.
+    input(
+        "Place the robot stationary in the desired test condition, "
+        "then press ENTER to begin force plotting. "
+        "Stop the test with Ctrl+C.\n"
+    )
+
+    # Connect only the RTDE receive interface; no motion-control interface.
+    rtde_receive = RTDEReceiveInterface(
+        config.host_ip,
+        SAMPLE_RATE_HZ
+    )
+
+    if not rtde_receive.isConnected():
+        raise RuntimeError(
+            f"Could not connect to RTDE at {config.host_ip}"
+        )
+
+    # By default, don't subtract an initial reading. Enable tare only if
+    # you want to establish a baseline with the TCP unloaded.
+    tare_offset_tcp = np.zeros(3)
+
+    if TARE_AT_START:
+        tare_offset_tcp = collect_tare_offset(rtde_receive)
+
+    viewer = ForceViewerStream(FORCE_VIEWER_PATH)
+
+    start_time = time.monotonic()
+    sample_period = 1.0 / SAMPLE_RATE_HZ
+    next_sample_time = start_time
+    sample_count = 0
+
+    print(
+        f"Reading stationary TCP force at a requested "
+        f"{SAMPLE_RATE_HZ:.1f} Hz."
+    )
+    print(
+        "No robot motion commands are sent. Press Ctrl+C to finish "
+        "and reveal the viewer's save/discard controls."
+    )
+
+    try:
+        while True:
+            force_tcp, tcp_speed_m_s = read_tcp_sample(rtde_receive)
+
+            # Apply optional software baseline correction.
+            force_tcp = force_tcp - tare_offset_tcp
+
+            elapsed_s = time.monotonic() - start_time
+
+            # Send the sample to the live viewer; don't flood the terminal.
+            viewer.add_sample(
+                elapsed_s,
+                force_tcp,
+                tcp_speed_m_s
+            )
+            sample_count += 1
+
+            # Pace polling at the requested rate.
+            next_sample_time += sample_period
+            remaining_s = next_sample_time - time.monotonic()
+
+            if remaining_s > 0:
+                time.sleep(remaining_s)
+            else:
+                # Don't busy-loop to catch up if the host falls behind.
+                next_sample_time = time.monotonic()
 
     except KeyboardInterrupt:
-
-        print()
-        print("Test interrupted by user.")
+        print("\nStationary force test stopped.")
 
     finally:
+        duration_s = max(time.monotonic() - start_time, 1e-9)
+        average_rate_hz = sample_count / duration_s
 
-        print()
-        print("Stopping force mode...")
+        # Finish the recording so the viewer enables its save/discard options.
+        viewer.finish()
 
-        send_urscript(
-            "end_force_mode()",
-            wait=0.05
-        )
-
-        time.sleep(0.1)
-
-        print()
-        print("STATIONARY FORCE TEST COMPLETE")
-        print()
+        try:
+            rtde_receive.disconnect()
+        except Exception:
+            pass
 
         print(
-            f"Commanded Task Fz: "
-            f"{COMMAND_FORCE:+.3f} N"
+            f"Collected {sample_count} samples in {duration_s:.2f} seconds "
+            f"({average_rate_hz:.1f} samples/s average)."
         )
-
-        print(
-            f"Final Measured Task Fz: "
-            f"{final_raw_task_fz:+.3f} N"
-        )
-
-        print(
-            f"Final Task Vz: "
-            f"{final_vz_task:+.5f} m/s"
-        )
-
-        print()
 
 
 if __name__ == "__main__":

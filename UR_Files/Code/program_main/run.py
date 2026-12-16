@@ -25,6 +25,8 @@ arm_config.rosin_cycles = 1      # Number of Up, Down Bows Before Rosin Completi
 config.simple = True        
 config.data_collection = True
 arm_config.data_collection_cycles = 1            # How Many Trials Per Test Condition
+arm_config.data_collection_neutral_dwell_s = 2.0     # How Many Seconds to Wait Between Trials for Everything to Reset
+arm_config.data_collection_lift_mm = 10.0
 
 # Manual Calibration for Simple Program
 arm_config.tcp_y_offset_mm = 0.0                    # Offset Along the Length of Violin (Distance from Bridge)
@@ -32,8 +34,8 @@ arm_config.tcp_y_offset_mm = 0.0                    # Offset Along the Length of
 arm_config.tcp_z_offset_mm_by_string = {            # Offset Towards the String 
     "G": 0.0,
     "D": 0.0,
-    "A": 2.0,
-    "E": 2.0,
+    "A": 0.0,
+    "E": 0.0,
 }
 
 arm_config.bow_roll_deg = 0.0                        # Change Bow Hair Contact Area
@@ -41,8 +43,8 @@ arm_config.bow_roll_deg = 0.0                        # Change Bow Hair Contact A
 arm_config.stroke_pitch_deg_by_string = {            # Accounts for Uneven Frog/Tip Forces
     "G": 0.0,
     "D": 0.0,
-    "A": 1.0,
-    "E": 1.0,
+    "A": 0.0,
+    "E": 0.0,
 }
 
 arm_config.stroke_axis = "x"
@@ -53,20 +55,20 @@ arm_config.simple_approach_speed = 0.04
 arm_config.simple_approach_acceleration = 0.05
 
 # Simple Data Collection Independent Variables
+arm_config.data_collection_target_velocity_m_s = 0.1
+
 arm_config.data_collection_y_offsets_mm = [      # Distance From Bridge
     -10.0 + arm_config.tcp_y_offset_mm,
     0.0 + arm_config.tcp_y_offset_mm,
     10.0 + arm_config.tcp_y_offset_mm
 ]
 
-arm_config.data_collection_velocities_m_s = [    # Bowing Velocities
-    0.02,
-    0.03,
-    0.04,
-    0.05
+arm_config.data_collection_accelerations_m_s2 = [    # Bowing Velocities
+    0.05,
+    0.1,
+    0.15,
+    0.2
 ]
-
-
 
 # PID Settings for Main Program
 arm_config.manual_force_pid = {

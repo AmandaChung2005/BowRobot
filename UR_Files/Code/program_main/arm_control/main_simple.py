@@ -28,15 +28,15 @@ print(
 
 
 # Move to the calibrated home position.
-user.beep()
-user.wait_for_enter("Move to Home")
+# user.beep()
+# user.wait_for_enter("Move to Home")
 
-robot.moveJ_safe(
-    arm_config.home_joints,
-    arm_config.joint_speed,
-    arm_config.joint_acceleration,
-    arm_config.home_position
-)
+# robot.moveJ_safe(
+#     arm_config.home_joints,
+#     arm_config.joint_speed,
+#     arm_config.joint_acceleration,
+#     arm_config.home_position
+# )
 
 
 # Move to violin hover before selecting the string.
@@ -87,25 +87,44 @@ if getattr(config, "data_collection", False):
     y_offsets_mm = list(
         arm_config.data_collection_y_offsets_mm
     )
-    velocities_m_s = list(
-        arm_config.data_collection_velocities_m_s
+    accelerations_m_s2 = list(
+        arm_config.data_collection_accelerations_m_s2
     )
-    cycles = int(arm_config.data_collection_cycles)
+
+    target_velocity_m_s = float(
+        arm_config.data_collection_target_velocity_m_s
+    )
+
+    repetitions = int(
+        arm_config.data_collection_cycles
+    )
+
 
     if not y_offsets_mm:
         raise ValueError(
             "data_collection_y_offsets_mm cannot be empty"
         )
 
-    if not velocities_m_s:
+    if not accelerations_m_s2:
         raise ValueError(
             "data_collection_velocities_m_s cannot be empty"
         )
 
-    if cycles <= 0:
+    if target_velocity_m_s <= 0:
+        raise ValueError(
+            "data_collection_target_velcoity_m_s must be positive"
+        )
+
+    if repetitions <= 0:
         raise ValueError(
             "data_collection_cycles must be positive"
         )
+
+
+    total_conditions = (
+        len(y_offsets_mm) * len(accelerations_m_s2)
+    )
+    trial_index = 0
 
     output_directory = (
         Path(__file__).resolve().parent.parent
@@ -129,25 +148,31 @@ if getattr(config, "data_collection", False):
     )
     bow_roll_deg = float(arm_config.bow_roll_deg)
 
-    data_collection_cycles = int(arm_config.data_collection_cycles)
-    bowing_cycles = int(arm_config.bowing_cycles)
-
-    if data_collection_cycles <= 0:
-        raise ValueError(
-            "data_collection_cycles must be positive"
-        )
-
-    if bowing_cycles <= 0:
-        raise ValueError(
-            "bowing_cycles must be positive"
-        )
-
-    total_trials = (
-        len(y_offsets_mm)
-        * len(velocities_m_s)
-        * data_collection_cycles
+    initial_poses = robot.make_simple_bow_poses(
+        frog_pose=frog_pose,
+        stroke_length_mm=arm_config.stroke_length_mm,
+        stroke_axis=arm_config.stroke_axis,
+        stroke_direction=arm_config.stroke_direction,
+        tcp_y_offset_mm=float(y_offsets_mm[0]),
+        z_offset_mm=z_offset_mm,
+        pitch_deg=pitch_deg,
+        bow_roll_deg=arm_config.bow_roll_deg
     )
 
+    initial_path = robot.make_simple_bow_path(
+        bow_poses=initial_poses,
+        start_pos="frog"
+    )
+
+    initial_approach_pose = robot.move_to_bow_start(
+        hover_pose=cal["violin_hover_position"],
+        start_pose=initial_path[0],
+        approach_height_mm=arm_config.approach_height_mm,
+        speed=arm_config.simple_approach_speed,
+        acceleration=arm_config.simple_approach_acceleration
+    )
+
+ 
     user.beep()
     user.wait_for_enter(
         "Data-collection sweep is ready. "
@@ -155,49 +180,40 @@ if getattr(config, "data_collection", False):
     )
 
 
-    trial_index = 0
-    start_from_approach = False
+    at_frog_contact = True
+
 
     # Each combination gets one separate CSV file.
-    for repetition in range(1, data_collection_cycles + 1):
+    for repetition in range(1, repetitions + 1):
         print(
             f"\n=== DATA-COLLECTION SWEEP "
-            F"{repetition}/{data_collection_cycles} ==="
+            F"{repetition}/{repetitions} ==="
         )
 
         for y_offset_mm in y_offsets_mm:
-            for velocity_m_s in velocities_m_s:
+            for acceleration_m_s2 in accelerations_m_s2:
                 trial_index += 1
                 y_offset_mm = float(y_offset_mm)
-                velocity_m_s = float(velocity_m_s)
+                acceleration_m_s2 = float(acceleration_m_s2)
 
-                if velocity_m_s <= 0:
+                if acceleration_m_s2 <= 0:
                     raise ValueError(
                         "Every data-collection velocity must be positive"
                     )
+                
 
-                # Make a unique filename for the trial.
-                timestamp = datetime.now().strftime(
-                    "%Y%m%d_%H%M%S_%f"
+                print("\n" + "=" * 72)
+                print(
+                    f"Condition {trial_index}/{total_conditions * repetitions} | "
+                    f"string={current_string} | "
+                    f"Y offset={y_offset_mm:.2f} mm | "
+                    f"acceleration={acceleration_m_s2:.3f} m/s^2 | "
+                    f"target speed={target_velocity_m_s:.3f} m/s | "
+                    f"repetition={repetition}/{repetitions}"
                 )
-                y_label = (
-                    f"{y_offset_mm:+.1f}"
-                    .replace("+", "p")
-                    .replace("-", "n")
-                    .replace(".", "p")
-                )
-                speed_label = f"{velocity_m_s:.4f}".replace(".", "p")
+                print("=" * 72, flush=True)
 
-                csv_path = output_directory / (
-                    f"{safe_string}_"
-                    f"y_{y_label}mm_"
-                    f"v_{speed_label}mps_"
-                    f"{timestamp}.csv"
-                )
-
-                # Build this trial's path using frog calibration and the run.py
-                # offsets, string-specific pitch/Z correction, and roll setting.
-                trial_poses = robot.make_simple_bow_poses(
+                poses = robot.make_simple_bow_poses(
                     frog_pose=frog_pose,
                     stroke_length_mm=arm_config.stroke_length_mm,
                     stroke_axis=arm_config.stroke_axis,
@@ -205,72 +221,160 @@ if getattr(config, "data_collection", False):
                     tcp_y_offset_mm=y_offset_mm,
                     z_offset_mm=z_offset_mm,
                     pitch_deg=pitch_deg,
-                    bow_roll_deg=bow_roll_deg
+                    bow_roll_deg=arm_config.bow_roll_deg
                 )
 
-
-                # Each data trial starts at frog and goes out to derived tip,
-                # then returns to frog.
-                trial_path = robot.make_simple_bow_path(
-                    bow_poses=trial_poses,
-                    start_pos="frog"
+                frog_pose_trial = np.asarray(
+                    poses["frog"],
+                    dtype=float
+                )
+                tip_pose_trial = np.asarray(
+                    poses["tip"],
+                    dtype=float
                 )
 
-                print("\n" + "=" * 70)
-                print(f"Data collection trial {trial_index}")
-                print(f"String: {current_string}")
-                print(f"TCP-local Y offset: {y_offset_mm:.2f} mm")
-                print(f"Bow speed: {velocity_m_s:.4f} m/s")
-                print(f"Bow roll: {bow_roll_deg:+.2f} degrees")
-                print(f"Cycles: {cycles}")
-                print(f"CSV: {csv_path}")
-                print("=" * 70, flush=True)
+                if not np.allclose(
+                    frog_pose_trial[:3],
+                    initial_path[0][:3],
+                    atol=0.1
+                ):
+                    raised_frog = frog_pose_trial.copy()
+                    raised_frog[2] += arm_config.data_collection_lift_mm
 
-                approach_pose = robot.run_simple_bow_trial(
-                    bow_path=trial_path,
-                    hover_pose=cal["violin_hover_position"],
-                    approach_height_mm=arm_config.approach_height_mm,
-                    approach_speed=arm_config.simple_approach_speed,
-                    approach_acceleration=(
+                    robot.moveL(
+                        raised_frog.tolist(),
+                        arm_config.simple_approach_speed,
                         arm_config.simple_approach_acceleration
-                    ),
-                    bow_speed=velocity_m_s,
-                    bow_acceleration=arm_config.bow_acceleration,
-                    cycles=cycles,
-                    csv_path=csv_path,
-                    csv_metadata={
+                    )
+
+                    robot.moveL(
+                        initial_approach_pose,
+                        arm_config.simple_approach_speed,
+                        arm_config.simple_approach_acceleration
+                    )
+
+                    # Move laterally at the raised level to this condition.
+                    new_approach = frog_pose_trial.copy()
+                    new_approach[2] += arm_config.approach_height_mm
+
+                    robot.moveL(
+                        new_approach.tolist(),
+                        arm_config.simple_approach_speed,
+                        arm_config.simple_approach_acceleration
+                    )
+
+                    robot.moveL(
+                        frog_pose_trial.tolist(),
+                        arm_config.simple_approach_speed,
+                        arm_config.simple_approach_acceleration
+                    )
+
+                    at_frog_contact = True
+
+                # Create one file per stroke direction.
+                timestamp = datetime.now().strftime(
+                    "%Y%m%d_%H%M%S_%f"
+                )
+
+                y_label = (
+                    f"{y_offset_mm:+.1f}"
+                    .replace("+", "p")
+                    .replace("-", "m")
+                    .replace(".", "p")
+                )
+
+                acceleration_label = (
+                    f"{acceleration_m_s2:.3f}"
+                    .replace(".", "p")
+                )
+
+                for direction, start_pose, end_pose in (
+                    ("frog_to_tip", frog_pose_trial, tip_pose_trial),
+                    ("tip_to_frog", tip_pose_trial, frog_pose_trial),
+                ):
+                    timestamp = datetime.now().strftime(
+                        "%Y%m%d_%H%M%S_%f"
+                    )
+
+                    csv_path = output_directory / (
+                        f"{safe_string}_"
+                        f"y_{y_label}mm_"
+                        f"a_{acceleration_label}mps2_"
+                        f"{direction}_"
+                        f"{timestamp}.csv"
+                    )
+
+                    metadata = {
                         "string": current_string,
                         "trial_index": trial_index,
+                        "data_collection_repetition": repetition,
+                        "direction": direction,
                         "tcp_y_offset_mm": y_offset_mm,
-                        "commanded_bow_speed_m_s": velocity_m_s,
-                        "cycle_count": cycles,
+                        "target_bow_velocity_m_s": target_velocity_m_s,
+                        "commanded_bow_acceleration_m_s2": acceleration_m_s2,
                         "stroke_length_mm": arm_config.stroke_length_mm,
                         "stroke_axis": arm_config.stroke_axis,
                         "stroke_direction": arm_config.stroke_direction,
                         "stroke_pitch_deg": pitch_deg,
                         "tcp_z_offset_mm": z_offset_mm,
-                        "bow_roll_deg": bow_roll_deg,
-                    },
-                    autonomous=True,
-                    start_from_approach = (trial_index > 1),
-                    return_to_hover = False
-                )
+                        "bow_roll_deg": arm_config.bow_roll_deg,
+                    }
 
-                start_from_approach = True
+                    print(
+                        f"\nCondition {trial_index}: {direction} | "
+                        f"Y offset={y_offset_mm:.1f} mm | "
+                        f"acceleration={acceleration_m_s2:.3f} m/s^2 | "
+                        f"target speed={target_velocity_m_s:.3f} m/s",
+                        flush=True
+                    )
+
+                    robot.run_data_collection_stroke(
+                        start_pose=start_pose,
+                        end_pose=end_pose,
+                        csv_path=csv_path,
+                        metadata=metadata,
+                        target_velocity_m_s=target_velocity_m_s,
+                        acceleration_m_s2=acceleration_m_s2,
+                        lift_mm=arm_config.data_collection_lift_mm,
+                        neutral_dwell_s=(
+                            arm_config.data_collection_neutral_dwell_s
+                        ),
+                        approach_speed=arm_config.simple_approach_speed,
+                        approach_acceleration=(
+                            arm_config.simple_approach_acceleration
+                        )
+                    )
+
+                    at_frog_contact = direction == "tip_to_frog"
+
+    # After the complete sweep, lift clear and return to hover/home.
+    robot.moveL(
+        initial_approach_pose,
+        arm_config.simple_approach_speed,
+        arm_config.simple_approach_acceleration
+    )
+
+    robot.moveJ_safe(
+        cal["violin_hover_joints"],
+        arm_config.joint_speed,
+        arm_config.joint_acceleration,
+        cal["violin_hover_position"]
+    )
+
+    print(
+        f"\nData collection complete: "
+        f"{trial_index * 2} directional-stroke CSV files saved in:\n"
+        f"{output_directory}"
+    )
 
     robot.moveJ(
         arm_config.home_joints,
         arm_config.joint_speed,
         arm_config.joint_acceleration
     )
-
-    print(
-        f"\nData collection complete: {total_trials} CSV files saved in:\n"
-        f"{output_directory}"
-    )
-
     robot.stop()
     sys.exit()
+
 
 
 # ---------------------------------------------------------------------------

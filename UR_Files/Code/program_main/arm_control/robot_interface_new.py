@@ -791,6 +791,147 @@ def stop_force_csv_recorder(recorder):
 
     return recorder["path"]
 
+def run_data_collection_stroke(
+    start_pose,
+    end_pose,
+    csv_path,
+    metadata,
+    target_velocity_m_s,
+    acceleration_m_s2,
+    lift_mm,
+    neutral_dwell_s,
+    approach_speed,
+    approach_acceleration
+):
+    start_pose = np.asarray(
+        as_list(start_pose),
+        dtype=float
+    ).flatten()
+
+    end_pose = np.asarray(
+        as_list(end_pose),
+        dtype=float
+    ).flatten()
+
+    if start_pose.shape != (6,) or end_pose.shape != (6,):
+        raise ValueError("Stroke poses must each contain 6 values")
+
+    if not np.all(np.isfinite(start_pose)) or not np.all(
+        np.isfinite(end_pose)
+    ):
+        raise ValueError("Stroke poses must be finite")
+
+    target_velocity_m_s = float(target_velocity_m_s)
+    acceleration_m_s2 = float(acceleration_m_s2)
+    lift_mm = float(lift_mm)
+    neutral_dwell_s = float(neutral_dwell_s)
+
+    if target_velocity_m_s <= 0:
+        raise ValueError("target_velocity_m_s must be positive")
+    if acceleration_m_s2 <= 0:
+        raise ValueError("acceleration_m_s2 must be positive")
+    if lift_mm <= 0:
+        raise ValueError("lift_mm must be positive")
+    if neutral_dwell_s < 0:
+        raise ValueError("neutral_dwell_s cannot be negative")
+
+    # Validate that the stroke has enough travel to accelerate and
+    # decelerate at the requested speed.
+    stroke_distance_m = float(
+        np.linalg.norm(end_pose[:3] - start_pose[:3]) / 1000.0
+    )
+    ramp_distance_m = (
+        target_velocity_m_s ** 2 / acceleration_m_s2
+    )
+
+    if ramp_distance_m >= stroke_distance_m:
+        raise ValueError(
+            f"Stroke is {stroke_distance_m:.3f} m, but reaching "
+            f"{target_velocity_m_s:.3f} m/s and decelerating at "
+            f"{acceleration_m_s2:.3f} m/s^2 needs about "
+            f"{ramp_distance_m:.3f} m. "
+            "Reduce target speed, increase acceleration, or lengthen the stroke."
+        )
+
+    raised_start = start_pose.copy()
+    raised_start[2] += lift_mm
+
+    raised_end = end_pose.copy()
+    raised_end[2] += lift_mm
+
+    # Move at a raised height to above this stroke's start point.
+    current_pose = current_pose_mm()
+    travel_pose = raised_start.copy()
+    travel_pose[2] = max(
+        float(current_pose[2]),
+        float(raised_start[2])
+    )
+
+    moveL(
+        travel_pose.tolist(),
+        approach_speed,
+        approach_acceleration
+    )
+
+    # Lower to the raised start point if the transit height was higher.
+    if abs(travel_pose[2] - raised_start[2]) > 0.5:
+        moveL(
+            raised_start.tolist(),
+            approach_speed,
+            approach_acceleration
+        )
+
+    # Zero force separately for this direction while the bow is lifted.
+    force_offset = zero_force_sensor()
+    set_force_offset(force_offset)
+
+    # Lower onto the stroke start after zeroing.
+    moveL(
+        start_pose.tolist(),
+        approach_speed,
+        approach_acceleration
+    )
+
+
+    # Start a fresh CSV and graph for this directional stroke.
+    recorder = start_force_csv_recorder(
+        csv_path=csv_path,
+        metadata=metadata,
+        sample_rate_hz=float(
+            getattr(config, "rtde_freq", 500.0)
+        ),
+        show_graph=True
+    )
+
+    try:
+        # One blocking linear move: starts from rest, ramps to target speed,
+        # cruises if there is enough stroke length, and stops at the endpoint.
+        moveL(
+            end_pose.tolist(),
+            target_velocity_m_s,
+            acceleration_m_s2
+        )
+    except Exception:
+        try:
+            stop()
+        except Exception:
+            pass
+        raise
+    finally:
+        # Stop the CSV and finish this stroke's unsaved graph.
+        stop_force_csv_recorder(recorder)
+
+    moveL(
+        raised_end.tolist(),
+        approach_speed,
+        approach_acceleration
+    )
+
+    # Let the acoustic/mechanical system settle while force recording is off.
+    time.sleep(neutral_dwell_s)
+
+    return raised_end.tolist()
+
 # Motion control
 def moveJ(joints, speed, acceleration):    
     print("\nMoving...")
