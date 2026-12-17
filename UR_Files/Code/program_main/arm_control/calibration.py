@@ -177,7 +177,6 @@ def select_violin_position():
             "\nSelect Rosin Position:\n"
             " [H] Hover\n"
             " [F] Frog\n"
-            " [T] Tip\n"
             " [B] Back to Calibration Menu\n"
         ).strip().lower()
 

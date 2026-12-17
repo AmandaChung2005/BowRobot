@@ -72,6 +72,33 @@ if getattr(config, "data_collection", False):
     current_string = current_string.upper()
     arm_config.current_string = current_string
 
+    try:
+        tcp_z_offset_mm = float(
+            arm_config.tcp_z_offset_mm_by_string[current_string]
+        )
+        stroke_pitch_deg = float(
+            arm_config.stroke_pitch_deg_by_string[current_string]
+        )
+        bow_roll_deg = float(arm_config.bow_roll_deg)
+    except KeyError as exc:
+        raise ValueError(
+            f"Missing simple-bowing setting for string {current_string}: {exc}"
+        ) from exc
+
+    bow_name = user.safe_input(
+        "Enter the Bow ID: "
+    ).strip()
+
+    while not bow_name:
+        print("Bow ID Can't Be Blank")
+        bow_name = user.safe_input(
+            "Enter the Bow ID: "
+        ).strip()
+
+    safe_bow_name = re.sub(
+        r"[^A-Za-z0-9_-]+", "_", bow_name
+    ).lower()
+
     # This simple path uses the frog calibration only. It does not read
     # the calibrated tip pose or tip joints.
     frog_pose = np.asarray(
@@ -112,7 +139,7 @@ if getattr(config, "data_collection", False):
 
     if target_velocity_m_s <= 0:
         raise ValueError(
-            "data_collection_target_velcoity_m_s must be positive"
+            "data_collection_target_velocity_m_s must be positive"
         )
 
     if repetitions <= 0:
@@ -140,38 +167,47 @@ if getattr(config, "data_collection", False):
     )
 
     # Read per-string settings once for this selected string.
-    z_offset_mm = float(
+    stroke_length_mm = float(arm_config.stroke_length_mm)
+    stroke_axis = arm_config.stroke_axis
+    stroke_direction = float(arm_config.stroke_direction)
+
+    base_tcp_y_offset_mm = float(
+        getattr(arm_config, "tcp_y_offset_mm", 0.0)
+    )
+
+    tcp_z_offset_mm = float(
         arm_config.tcp_z_offset_mm_by_string[current_string]
     )
-    pitch_deg = float(
+    stroke_pitch_deg = float(
         arm_config.stroke_pitch_deg_by_string[current_string]
     )
     bow_roll_deg = float(arm_config.bow_roll_deg)
 
+    # Use the first sweep Y offset for the initial approach.
+    initial_sweep_y_offset_mm = float(y_offsets_mm[0])
+    initial_y_offset_mm = (
+        base_tcp_y_offset_mm + initial_sweep_y_offset_mm)
+    initial_z_correction_mm = (
+        robot.interpolate_data_collection_z_correction(
+            initial_sweep_y_offset_mm,
+            arm_config.data_collection_z_correction_by_y_mm
+        )
+    )
+
+    initial_effective_z_offset_mm = (
+        tcp_z_offset_mm + initial_z_correction_mm
+    )
+
     initial_poses = robot.make_simple_bow_poses(
         frog_pose=frog_pose,
-        stroke_length_mm=arm_config.stroke_length_mm,
-        stroke_axis=arm_config.stroke_axis,
-        stroke_direction=arm_config.stroke_direction,
-        tcp_y_offset_mm=float(y_offsets_mm[0]),
-        z_offset_mm=z_offset_mm,
-        pitch_deg=pitch_deg,
-        bow_roll_deg=arm_config.bow_roll_deg
+        stroke_length_mm=stroke_length_mm,
+        stroke_axis=stroke_axis,
+        stroke_direction=stroke_direction,
+        tcp_y_offset_mm=initial_y_offset_mm,
+        z_offset_mm=initial_effective_z_offset_mm,
+        pitch_deg=stroke_pitch_deg,
+        bow_roll_deg=bow_roll_deg
     )
-
-    initial_path = robot.make_simple_bow_path(
-        bow_poses=initial_poses,
-        start_pos="frog"
-    )
-
-    initial_approach_pose = robot.move_to_bow_start(
-        hover_pose=cal["violin_hover_position"],
-        start_pose=initial_path[0],
-        approach_height_mm=arm_config.approach_height_mm,
-        speed=arm_config.simple_approach_speed,
-        acceleration=arm_config.simple_approach_acceleration
-    )
-
  
     user.beep()
     user.wait_for_enter(
@@ -194,6 +230,19 @@ if getattr(config, "data_collection", False):
             for acceleration_m_s2 in accelerations_m_s2:
                 trial_index += 1
                 y_offset_mm = float(y_offset_mm)
+                trial_y_offset_mm = (
+                    base_tcp_y_offset_mm + y_offset_mm
+                )
+                trial_z_correction_mm = (
+                    robot.interpolate_data_collection_z_correction(
+                        y_offset_mm,
+                        arm_config.data_collection_z_correction_by_y_mm
+                    )
+                )
+
+                trial_effective_z_offset_mm = (
+                    tcp_z_offset_mm + trial_z_correction_mm
+                )
                 acceleration_m_s2 = float(acceleration_m_s2)
 
                 if acceleration_m_s2 <= 0:
@@ -215,13 +264,13 @@ if getattr(config, "data_collection", False):
 
                 poses = robot.make_simple_bow_poses(
                     frog_pose=frog_pose,
-                    stroke_length_mm=arm_config.stroke_length_mm,
-                    stroke_axis=arm_config.stroke_axis,
-                    stroke_direction=arm_config.stroke_direction,
-                    tcp_y_offset_mm=y_offset_mm,
-                    z_offset_mm=z_offset_mm,
-                    pitch_deg=pitch_deg,
-                    bow_roll_deg=arm_config.bow_roll_deg
+                    stroke_length_mm=stroke_length_mm,
+                    stroke_axis=stroke_axis,
+                    stroke_direction=stroke_direction,
+                    tcp_y_offset_mm=trial_y_offset_mm,
+                    z_offset_mm=trial_effective_z_offset_mm,
+                    pitch_deg=stroke_pitch_deg,
+                    bow_roll_deg=bow_roll_deg
                 )
 
                 frog_pose_trial = np.asarray(
@@ -232,44 +281,6 @@ if getattr(config, "data_collection", False):
                     poses["tip"],
                     dtype=float
                 )
-
-                if not np.allclose(
-                    frog_pose_trial[:3],
-                    initial_path[0][:3],
-                    atol=0.1
-                ):
-                    raised_frog = frog_pose_trial.copy()
-                    raised_frog[2] += arm_config.data_collection_lift_mm
-
-                    robot.moveL(
-                        raised_frog.tolist(),
-                        arm_config.simple_approach_speed,
-                        arm_config.simple_approach_acceleration
-                    )
-
-                    robot.moveL(
-                        initial_approach_pose,
-                        arm_config.simple_approach_speed,
-                        arm_config.simple_approach_acceleration
-                    )
-
-                    # Move laterally at the raised level to this condition.
-                    new_approach = frog_pose_trial.copy()
-                    new_approach[2] += arm_config.approach_height_mm
-
-                    robot.moveL(
-                        new_approach.tolist(),
-                        arm_config.simple_approach_speed,
-                        arm_config.simple_approach_acceleration
-                    )
-
-                    robot.moveL(
-                        frog_pose_trial.tolist(),
-                        arm_config.simple_approach_speed,
-                        arm_config.simple_approach_acceleration
-                    )
-
-                    at_frog_contact = True
 
                 # Create one file per stroke direction.
                 timestamp = datetime.now().strftime(
@@ -297,6 +308,7 @@ if getattr(config, "data_collection", False):
                     )
 
                     csv_path = output_directory / (
+                        f"{safe_bow_name}_"
                         f"{safe_string}_"
                         f"y_{y_label}mm_"
                         f"a_{acceleration_label}mps2_"
@@ -309,15 +321,19 @@ if getattr(config, "data_collection", False):
                         "trial_index": trial_index,
                         "data_collection_repetition": repetition,
                         "direction": direction,
-                        "tcp_y_offset_mm": y_offset_mm,
+                        "tcp_y_offset_mm": trial_y_offset_mm,
+                        "data_collection_sweep_y_offset_mm": y_offset_mm,
                         "target_bow_velocity_m_s": target_velocity_m_s,
                         "commanded_bow_acceleration_m_s2": acceleration_m_s2,
                         "stroke_length_mm": arm_config.stroke_length_mm,
                         "stroke_axis": arm_config.stroke_axis,
                         "stroke_direction": arm_config.stroke_direction,
-                        "stroke_pitch_deg": pitch_deg,
-                        "tcp_z_offset_mm": z_offset_mm,
+                        "stroke_pitch_deg": stroke_pitch_deg,
+                        "tcp_z_offset_mm": tcp_z_offset_mm,
+                        "data_collection_z_correction_mm": trial_z_correction_mm,
+                        "effective_tcp_z_offset_mm": trial_effective_z_offset_mm,
                         "bow_roll_deg": arm_config.bow_roll_deg,
+                        "bow_id": bow_name
                     }
 
                     print(
@@ -348,11 +364,6 @@ if getattr(config, "data_collection", False):
                     at_frog_contact = direction == "tip_to_frog"
 
     # After the complete sweep, lift clear and return to hover/home.
-    robot.moveL(
-        initial_approach_pose,
-        arm_config.simple_approach_speed,
-        arm_config.simple_approach_acceleration
-    )
 
     robot.moveJ_safe(
         cal["violin_hover_joints"],

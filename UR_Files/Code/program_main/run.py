@@ -32,19 +32,19 @@ arm_config.data_collection_lift_mm = 10.0
 arm_config.tcp_y_offset_mm = 0.0                    # Offset Along the Length of Violin (Distance from Bridge)
 
 arm_config.tcp_z_offset_mm_by_string = {            # Offset Towards the String 
-    "G": 0.0,
-    "D": 0.0,
-    "A": 0.0,
-    "E": 0.0,
+    "G": 0.5,
+    "D": -2.5,
+    "A": -1.0,
+    "E": -2.0,
 }
 
-arm_config.bow_roll_deg = 0.0                        # Change Bow Hair Contact Area
+arm_config.bow_roll_deg = -10.0                        # Change Bow Hair Contact Area
 
 arm_config.stroke_pitch_deg_by_string = {            # Accounts for Uneven Frog/Tip Forces
-    "G": 0.0,
-    "D": 0.0,
-    "A": 0.0,
-    "E": 0.0,
+    "G": 2.5,
+    "D": 2.5,
+    "A": 2.5,
+    "E": 2.5,
 }
 
 arm_config.stroke_axis = "x"
@@ -56,6 +56,12 @@ arm_config.simple_approach_acceleration = 0.05
 
 # Simple Data Collection Independent Variables
 arm_config.data_collection_target_velocity_m_s = 0.1
+
+arm_config.data_collection_z_correction_by_y_mm = {
+    -10.0: 2,
+    0.0: 0.0,
+    10.0: -2.0
+}
 
 arm_config.data_collection_y_offsets_mm = [      # Distance From Bridge
     -10.0 + arm_config.tcp_y_offset_mm,

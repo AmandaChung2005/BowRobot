@@ -1221,13 +1221,21 @@ def moveL(pose, speed, acceleration):
         current[:3] - target_pose[:3] / 1000.0
     )
 
-    rotation_error = np.linalg.norm(
-        current[3:6] - np.deg2rad(target_pose[3:6])
+    target_rotation = Rotation.from_rotvec(
+        np.deg2rad(target_pose[3:6])
     )
+
+    current_rotation = Rotation.from_rotvec(
+        current[3:6]
+    )
+
+    rotation_error = (
+        current_rotation.inv() * target_rotation
+    ).magnitude()
 
     if (
         position_error < 0.001
-        and rotation_error < np.deg2rad(1.0)
+        and rotation_error < np.deg2rad(0.1)
     ):
         print("Already at Target Cartesian Position")
         return
@@ -2788,9 +2796,6 @@ def make_simple_bow_poses(
             stroke_direction * stroke_length_mm * fraction
         )
 
-        # Interpolate the configured Z correction along the stroke.
-        local_position[2] += z_offset_mm * fraction
-
         # Add any extra vertical slope specified by pitch.
         local_position[2] += (
             stroke_direction
@@ -2804,6 +2809,18 @@ def make_simple_bow_poses(
             frog_pose[:3]
             + frog_rotation_matrix @ local_position
         )
+
+        # Cancel the base-frame Z movement caused by the TCP-local lateral offset.
+        # This keeps Y-offset trials at the same base-frame height.
+        lateral_offset_base_z_mm = (
+            frog_rotation_matrix[2, offset_index]
+            * tcp_y_offset_mm
+        )
+        position_base[2] -= lateral_offset_base_z_mm
+
+        # Apply the per-string Z calibration uniformly to the full stroke.
+        # Positive means down in robot base-frame Z; negative means up.
+        position_base[2] -= z_offset_mm
 
         pose = frog_pose.copy()
         pose[:3] = position_base
@@ -2895,29 +2912,49 @@ def move_to_bow_start(
             "approach_height_mm must be positive and finite"
         )
 
+    # The approach point is above the contact/start pose in base-frame Z.
     approach_pose = start_pose.copy()
     approach_pose[2] += approach_height_mm
 
-    if hover_pose[2] <= approach_pose[2]:
-        raise ValueError(
-            "The calibrated hover Z must be above the approach-point Z. "
-            "Increase the hover height or reduce approach_height_mm."
-        )
-
-    travel_pose = start_pose.copy()
-    travel_pose[2] = hover_pose[2]
+    # Keep travel at least as high as hover and the required approach point.
+    travel_z_mm = max(
+        float(hover_pose[2]),
+        float(approach_pose[2])
+    )
 
     print(
-        "\nMoving to selected X/Y and bow orientation "
-        "at the existing hover height"
+        f"\nHover base Z: {hover_pose[2]:.2f} mm | "
+        f"Approach base Z: {approach_pose[2]:.2f} mm | "
+        f"Travel base Z: {travel_z_mm:.2f} mm"
     )
+
+    # Only raise at hover when the selected approach point is higher than
+    # the calibrated hover pose. This is needed for some string calibrations.
+    if travel_z_mm > hover_pose[2] + 0.5:
+        raised_hover_pose = hover_pose.copy()
+        raised_hover_pose[2] = travel_z_mm
+
+        print("\nApproach point is above hover; raising vertically at hover")
+        moveL(
+            raised_hover_pose.tolist(),
+            speed,
+            acceleration
+        )
+
+    # Move to target X/Y and bow orientation while holding the safe travel Z.
+    travel_pose = start_pose.copy()
+    travel_pose[2] = travel_z_mm
+
+    print("\nMoving to selected X/Y and bow orientation at travel height")
     moveL(
         travel_pose.tolist(),
         speed,
         acceleration
     )
 
-    print("\nLowering vertically to the approach position")
+    # Move vertically to the approach pose. This can be upward or downward
+    # depending on the calibration, although normally it is downward.
+    print("\nMoving vertically to the approach position")
     moveL(
         approach_pose.tolist(),
         speed,
@@ -3293,6 +3330,43 @@ def solveIK_urscript(
         [rtde_r.getOutputDoubleRegister(i) for i in ik_result_register],
         dtype = float
     )
+
+def interpolate_data_collection_z_correction(y_offset_mm, anchors):
+    """
+    Interpolate additional base-frame Z correction from sweep Y-offset
+    calibration points. Positive correction means down.
+    """
+    points = sorted(
+        (float(y), float(z))
+        for y, z in anchors.items()
+    )
+
+    if not points:
+        raise ValueError(
+            "data_collection_z_correction_by_y_mm cannot be empty"
+        )
+
+    y_values = np.asarray([point[0] for point in points], dtype=float)
+    z_values = np.asarray([point[1] for point in points], dtype=float)
+    y_offset_mm = float(y_offset_mm)
+
+    # Do not silently extrapolate beyond the calibrated correction range.
+    if y_offset_mm < y_values[0] or y_offset_mm > y_values[-1]:
+        raise ValueError(
+            f"Sweep Y offset {y_offset_mm:.2f} mm is outside the Z-correction "
+            f"anchor range [{y_values[0]:.2f}, {y_values[-1]:.2f}] mm. "
+            "Add an anchor in run.py for this offset range."
+        )
+
+    if len(points) == 1:
+        if not np.isclose(y_offset_mm, y_values[0]):
+            raise ValueError(
+                "With one Z-correction anchor, the sweep Y offset must "
+                "exactly match that anchor."
+            )
+        return float(z_values[0])
+
+    return float(np.interp(y_offset_mm, y_values, z_values))
 
 def get_middle_pose(string):
     frog = np.array(arm_config.data["string_paths"][string]["frog"])
